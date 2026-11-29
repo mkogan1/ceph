@@ -36,7 +36,20 @@
 
 #include <boost/endian/conversion.hpp>
 #include <openssl/aes.h>
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L // LOCAL HACK rhel8: openssl 1.1 stubs
 #include <openssl/core_names.h>
+#else
+#include <openssl/evp.h>
+struct OSSL_PARAM { int dummy; };
+#define OSSL_CIPHER_PARAM_CTS_MODE "cts_mode"
+static inline OSSL_PARAM OSSL_PARAM_construct_utf8_string(const char*, char*, size_t) { return {}; }
+static inline OSSL_PARAM OSSL_PARAM_construct_end() { return {}; }
+static inline int EVP_EncryptInit_ex2(EVP_CIPHER_CTX*, const EVP_CIPHER*, const unsigned char*, const unsigned char*, const OSSL_PARAM*) { return 0; }
+static inline int EVP_DecryptInit_ex2(EVP_CIPHER_CTX*, const EVP_CIPHER*, const unsigned char*, const unsigned char*, const OSSL_PARAM*) { return 0; }
+static inline EVP_CIPHER* EVP_CIPHER_fetch(void*, const char*, const char*) { return nullptr; }
+static inline void EVP_CIPHER_free(EVP_CIPHER*) {}
+#endif
 
 #include <array>
 #include <errno.h>

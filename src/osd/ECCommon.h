@@ -15,7 +15,8 @@
 
 #pragma once
 
-#include <expected>
+#include "include/expected.hpp" // LOCAL HACK rhel8
+namespace std { using tl::expected; using tl::unexpected; }
 #include <boost/intrusive/list.hpp>
 #include <utility>
 #include <fmt/format.h>

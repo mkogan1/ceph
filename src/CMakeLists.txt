@@ -850,7 +850,7 @@ add_executable(ceph-osd ${ceph_osd_srcs})
 set_target_properties(ceph-osd PROPERTIES
   JOB_POOL_LINK heavy_link_job_pool)
 add_dependencies(ceph-osd erasure_code_plugins extblkdev_plugins)
-target_link_libraries(ceph-osd osd os global-static common
+target_link_libraries(ceph-osd rt osd os global-static common # LOCAL HACK rhel8: rt
   ${ALLOC_LIBS}
   ${BLKID_LIBRARIES})
 if(WITH_FUSE)

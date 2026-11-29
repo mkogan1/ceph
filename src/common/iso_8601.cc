@@ -14,7 +14,7 @@
 
 // libc++ before 18 has a broken std::expected, see
 // https://github.com/llvm/llvm-project/issues/68552
-#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 180000
+#if 1 // LOCAL HACK rhel8: (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 180000)
 #include "include/expected.hpp"
 using tl::expected;
 using tl::unexpected;

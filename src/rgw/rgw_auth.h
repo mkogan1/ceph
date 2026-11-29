@@ -959,7 +959,7 @@ public:
   }
 
   const std::optional<RGWAccountInfo>& get_account() const override {
-    static constexpr std::optional<RGWAccountInfo> no_account;
+    static const std::optional<RGWAccountInfo> no_account; // LOCAL HACK rhel8
     return no_account;
   }
 

@@ -19,7 +19,8 @@
 #include <iostream>
 #include <sstream>
 #include <ranges>
-#include <expected>
+#include "include/expected.hpp" // LOCAL HACK rhel8
+namespace std { using tl::expected; using tl::unexpected; }
 #include <fmt/ostream.h>
 
 #include "ECInject.h"
