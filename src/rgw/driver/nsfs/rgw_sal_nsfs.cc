@@ -3368,15 +3368,42 @@ int FSEnt::read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& at
     }
   }
   const int afd = (use_fd >= 0) ? use_fd : get_fd();
-  const FSIdentity& aid = (use_fd >= 0) ? FSIdentity::none() : identity;
-
   /* this entry's own names, where it has them;  see own_xattr_strategy */
-  if (own_xattr_strategy) {
-    return get_x_attrs(y, dpp, afd, attrs, get_name(),
-		       own_xattr_strategy, nullptr, aid, {}, unknown);
+  const XattrStrategy* xs =
+    own_xattr_strategy ? own_xattr_strategy : xattr_strategy;
+  const XattrStrategy* alt = own_xattr_strategy ? nullptr : xattr_fallback;
+
+  /* An identity reading through a descriptor it opened itself, for
+   * reading:  a `user.*` value needs read permission, and the kernel
+   * checked the identity's when it opened the descriptor, as it does
+   * once for read(2) on it.  So the gateway reads the values directly,
+   * without a ring round trip as the identity.  It can because a
+   * request thread holds read-search from its bucket's load
+   * (Directory::open());  a thread that does not is refused, and reads
+   * as the identity below.  Into a set of its own, so that refusal
+   * leaves `attrs` as it was. */
+  if ((use_fd < 0) && identity.active() && fd_read_checked_as_identity()) {
+    Attrs read;
+    std::vector<std::string> unread;
+    const int r = get_x_attrs(y, dpp, afd, read, get_name(), xs, alt,
+			      FSIdentity::none(), {},
+			      unknown ? &unread : nullptr);
+    if ((r != -EACCES) && (r != -EPERM)) {
+      if (r == 0) {
+	for (auto& [k, v] : read) {
+	  attrs[k] = std::move(v);
+	}
+	if (unknown) {
+	  unknown->insert(unknown->end(), unread.begin(), unread.end());
+	}
+      }
+      return r;
+    }
   }
-  return get_x_attrs(y, dpp, afd, attrs, get_name(), xattr_strategy,
-		    xattr_fallback, aid, {}, unknown);
+
+  const FSIdentity& aid = (use_fd >= 0) ? FSIdentity::none() : identity;
+  return get_x_attrs(y, dpp, afd, attrs, get_name(), xs, alt, aid, {},
+		     unknown);
 }
 
 int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix, file::listing::FillRecorder* rec)
@@ -3519,6 +3546,8 @@ int File::create(const DoutPrefixProvider *dpp, optional_yield y,
 
   fd = ret;
   need_fsync = true;
+  /* O_RDWR as the identity, unless the access model raised it */
+  fd_opener = (identity.active() && !raised) ? identity : FSIdentity{};
 
   /* Made by the gateway, so its mode is the gateway's to set, and then
    * the object is the authenticated user's (DECISIONS.md 2026-10-20).
@@ -3606,6 +3635,8 @@ int File::open(const DoutPrefixProvider* dpp)
     }
 
   fd = ret;
+  /* open_as() opens as the identity and nothing else */
+  fd_opener = identity.active() ? identity : FSIdentity{};
 
   if (!direct_io) {
     /* fadvise only tunes buffered-read readahead; O_DIRECT bypasses the
@@ -3642,6 +3673,7 @@ int File::close()
   }
 
   int ret = ::close(fd);
+  fd_opener = {};
   if(ret < 0) {
     return ret;
   }

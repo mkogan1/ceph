@@ -6602,6 +6602,150 @@ TEST_F(NSFSImpersonatedRenameTest, ASharedReadHandleChecksTheCurrentCredentials)
   EXPECT_LT(prepare(alice), 0);
 }
 
+/* An object's attribute values are read as the gateway through the
+ * descriptor its identity opened for reading (FSEnt::read_attrs()):  the
+ * kernel checked the identity's read access at that open.  On a thread
+ * that has loaded its bucket, as every request's has, which holds the
+ * gateway's read-search.  With the ring withheld, a value read as the
+ * identity hops to the pool, where the counter sees it.  The read op's
+ * values make no hop;  its directory's, which alice opened too, are
+ * still read as alice. */
+TEST_F(NSFSImpersonatedRenameTest, AnObjectsValuesAreReadThroughItsIdentitysOpen)
+{
+  ASSERT_EQ(set_model("posix-strict"), 0);
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "own/k", "alice's"));
+  /* on a thread of its own:  a raise's restore keeps read-search, which
+   * would spoil later tests' controls on this binary's main thread */
+  const std::string v{"v"};
+  int marked = -1;
+  std::thread marker([&] {
+    marked = nsfs::with_capabilities(env->dpp, nsfs::cap_bit(CAP_DAC_OVERRIDE),
+      [&]() -> int {
+	return (::setxattr((bucket_path() / "own").c_str(),
+			   "user.nsfs:rgw.x-amz-meta-t", v.data(), v.size(),
+			   0) < 0) ? -errno : 0;
+      });
+  });
+  marker.join();
+  ASSERT_EQ(marked, 0);
+  inject_no_ring(alice, true);
+  int ret = -1, dir_ret = -1;
+  bool etag = false;
+  std::map<std::string, uint64_t> obj_hops, dir_hops;
+  std::thread reader([&] {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+			    null_yield) < 0) {
+      return;
+    }
+    (void) pool_hops(alice);
+    auto obj = b->get_object(rgw_obj_key("own/k"));
+    ret = obj->get_read_op(alice)->prepare(null_yield, env->dpp);
+    etag = obj->get_attrs().contains(RGW_ATTR_ETAG);
+    obj_hops = pool_hops(alice);
+    auto* nobj = static_cast<rgw::sal::NSFSObject*>(obj.get());
+    if (nobj->get_fsent() && nobj->get_fsent()->get_parent()) {
+      Attrs da;
+      dir_ret = nobj->get_fsent()->get_parent()->read_attrs(env->dpp,
+							    null_yield, da);
+    }
+    dir_hops = pool_hops(alice);
+  });
+  reader.join();
+  inject_no_ring(alice, false);
+  (void) pool_hops(alice, false);
+  ASSERT_EQ(ret, 0);
+  EXPECT_TRUE(etag);
+  EXPECT_EQ(obj_hops["attr_read"], 0u)
+      << "the values were read as the identity, though it had opened the "
+	 "object for reading";
+  ASSERT_EQ(dir_ret, 0);
+  EXPECT_GT(dir_hops["attr_read"], 0u)
+      << "the control:  the directory's values were not read as alice, so "
+	 "either the ring was not withheld or a directory took the shortcut";
+}
+
+/* Only a descriptor the identity itself opened stands for its check.  A
+ * descriptor the gateway opened, on an entry given bob's identity after,
+ * reads as bob, who cannot read alice's object;  and a directory bob can
+ * only search, opened as the gateway when bob's open was denied, reads
+ * as bob too, though the object in it that bob can read reads through
+ * his own open. */
+TEST_F(NSFSImpersonatedRenameTest, OnlyTheIdentitysOwnOpenStandsForItsReadCheck)
+{
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "private/k", "alice's"));
+  ASSERT_NO_FATAL_FAILURE(put_as(alice, "semi/k", "alice's"));
+  /* on a thread of its own, as in the test above */
+  const std::string v{"v"};
+  int modes = -1;
+  std::thread chmoder([&] {
+    modes = nsfs::with_capabilities(env->dpp,
+				    nsfs::cap_bit(CAP_FOWNER) |
+				    nsfs::cap_bit(CAP_DAC_OVERRIDE),
+      [&]() -> int {
+	const sf::path semi = bucket_path() / "semi";
+	if ((::chmod(semi.c_str(), 0771) < 0) ||
+	    (::chmod((semi / "k").c_str(), 0664) < 0) ||
+	    (::setxattr(semi.c_str(), "user.nsfs:rgw.x-amz-meta-t", v.data(),
+			v.size(), 0) < 0)) {
+	  return -errno;
+	}
+	return 0;
+      });
+  });
+  chmoder.join();
+  ASSERT_EQ(modes, 0);
+  nsfs::Credentials cred;
+  ASSERT_EQ(driver->get_credentials_for(env->dpp, rgw_owner{bob}, null_yield,
+					cred), 0);
+  const nsfs::FSIdentity bob_id{rgw_owner{bob}, cred};
+
+  int gw_stat = -1, gw_read = 0;
+  int model = -1, bob_stat = -1, file_read = -1, dir_read = 0;
+  bool dir_opened = false;
+  std::thread t([&] {
+    /* the gateway opens alice's object;  bob is put on the entry after */
+    auto gw = bucket->get_object(rgw_obj_key("private/k"));
+    auto* ngw = static_cast<rgw::sal::NSFSObject*>(gw.get());
+    gw_stat = ngw->stat(env->dpp);
+    if ((gw_stat == 0) && ngw->get_fsent() &&
+	(ngw->get_fsent()->open(env->dpp) == 0)) {
+      ngw->get_fsent()->set_identity(bob_id);
+      Attrs a;
+      gw_read = ngw->get_fsent()->read_attrs(env->dpp, null_yield, a);
+    }
+
+    /* bob reaches semi/k through a directory he can only search */
+    model = set_model("s3-native");
+    auto obj = bucket->get_object(rgw_obj_key("semi/k"));
+    auto* nobj = static_cast<rgw::sal::NSFSObject*>(obj.get());
+    nobj->set_access(bob_id, /*ro=*/true);
+    bob_stat = nobj->stat(env->dpp);
+    if ((bob_stat == 0) && nobj->get_fsent()) {
+      Attrs fa;
+      file_read = nobj->get_fsent()->read_attrs(env->dpp, null_yield, fa);
+      nsfs::Directory* semi = nobj->get_fsent()->get_parent();
+      if (semi && (semi->get_name() == "semi") && (semi->get_fd() >= 0)) {
+	dir_opened = true;
+	Attrs da;
+	dir_read = semi->read_attrs(env->dpp, null_yield, da);
+      }
+    }
+  });
+  t.join();
+  ASSERT_EQ(gw_stat, 0);
+  EXPECT_TRUE((gw_read == -EACCES) || (gw_read == -EPERM))
+      << "a descriptor the gateway opened stood for bob's read check: "
+      << cpp_strerror(-gw_read);
+  ASSERT_EQ(model, 0);
+  ASSERT_EQ(bob_stat, 0);
+  EXPECT_EQ(file_read, 0) << "bob's own open of an object he can read";
+  ASSERT_TRUE(dir_opened) << "the walk left no open directory to read";
+  EXPECT_TRUE((dir_read == -EACCES) || (dir_read == -EPERM))
+      << "a directory bob cannot read was read for him: "
+      << cpp_strerror(-dir_read);
+}
+
 /* The identity's open refuses a link swapped in after the stat, as the
  * gateway's does (AFileSwappedForALinkAfterItsStatIsNotOpened):
  * open_as() adds O_NOFOLLOW for every caller.  The entry is alice's
@@ -6854,7 +6998,10 @@ TEST_F(NSFSImpersonatedRenameTest, AnIdentitysLinksAndAttributesTakeNoHop)
     case Route::withheld:
       EXPECT_GT(hops["link"], 0u);
       EXPECT_GT(hops["attr_write"], 0u);
-      EXPECT_GT(hops["attr_read"], 0u);
+      /* none to make:  each read here is through a descriptor alice
+       * opened herself, which the gateway reads (FSEnt::read_attrs());
+       * AnObjectsValuesAreReadThroughItsIdentitysOpen has one that hops */
+      EXPECT_EQ(hops["attr_read"], 0u);
       break;
     case Route::metadata_on_pool:
       /* the changes go to the pool;  the reads stay on the ring */

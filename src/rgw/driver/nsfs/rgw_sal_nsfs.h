@@ -447,6 +447,12 @@ public:
   virtual int read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& attrs,
 			 int use_fd = -1,
 			 std::vector<std::string>* unknown = nullptr);
+  /* Whether this entry's own descriptor was opened, for reading, by the
+   * identity the entry carries now.  The kernel checked that identity's
+   * read access then, and checks it no more for this descriptor, so
+   * read_attrs() reads the values as the gateway.  Only a File knows:
+   * a Directory's open can fall back to the gateway's. */
+  virtual bool fd_read_checked_as_identity() const { return false; }
   /* src_as_gateway:  the access model permits the gateway to read a
    * source the filesystem denies the authenticated user.  Resolved by the
    * caller, which knows the bucket;  see clone_file_by_copy(). */
@@ -476,6 +482,10 @@ public:
 class File : public FSEnt {
 protected:
   bool direct_io{false};
+  /* who opened `fd`:  `identity` when open() or an unraised create()
+   * opened it as that identity, else none.  Not copied, as `fd` is
+   * not. */
+  FSIdentity fd_opener;
 
 public:
   File(std::string _name, Directory* _parent, CephContext* _ctx) : FSEnt(_name, _parent, _ctx)
@@ -484,6 +494,14 @@ public:
     {}
   File(const File& _f) : FSEnt(_f) {}
   virtual ~File() { close(); }
+
+  bool fd_read_checked_as_identity() const override {
+    return (fd >= 0) && fd_opener.active() &&
+	   (fd_opener.key == identity.key) && (fd_opener.gen == identity.gen) &&
+	   (fd_opener.cred.uid == identity.cred.uid) &&
+	   (fd_opener.cred.gid == identity.cred.gid) &&
+	   (fd_opener.cred.groups == identity.cred.groups);
+  }
 
   virtual uint64_t get_size() { return stx.stx_size; }
   virtual ObjectType get_type() override { return ObjectType::FILE; };
